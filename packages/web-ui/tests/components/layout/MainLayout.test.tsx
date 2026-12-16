@@ -66,6 +66,10 @@ vi.mock('@/hooks/useGlobalShortcuts', () => ({
     useGlobalShortcuts: vi.fn(),
 }));
 
+vi.mock('@/hooks/useMouseNavigation', () => ({
+    useMouseNavigation: vi.fn(),
+}));
+
 vi.mock('@/hooks/useAppMenu', () => ({
     useAppMenu: vi.fn(),
 }));

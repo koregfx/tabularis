@@ -10,6 +10,7 @@ import {useAutoConnectFromUrl} from '@/hooks/useAutoConnectFromUrl';
 import {useConnectionLayoutContext} from '@/hooks/useConnectionLayoutContext';
 import {useConnectionWindowLifecycle} from '@/hooks/useConnectionWindowLifecycle';
 import {useGlobalShortcuts} from '@/hooks/useGlobalShortcuts';
+import {useMouseNavigation} from '@/hooks/useMouseNavigation';
 import {isEditorRoute} from '@/routing';
 import {resolveRenderedSplitLayout} from '@/utils/connectionLayout';
 import {ROOT_COMMAND_SCOPE_ID} from '@/utils/commandScopeStore';
@@ -30,6 +31,7 @@ const MainLayoutContent = () => {
     const {splitView, isSplitVisible} = useConnectionLayoutContext();
     const location = useLocation();
     useGlobalShortcuts();
+    useMouseNavigation();
     useAppMenu();
     useAutoConnectFromUrl();
     useConnectionWindowLifecycle();
