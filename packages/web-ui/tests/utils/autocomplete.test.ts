@@ -3,8 +3,11 @@ import {
     applyKeywordCase,
     clearAutocompleteCache,
     findOpenIdentifierQuote,
+    getCachedSchemaTables,
+    getSchemaTables,
     getTableColumns,
     needsKeywordCaseRetrigger,
+    prefetchSchemaTables,
     registerSqlAutocomplete as registerSqlAutocompleteImpl,
     resolveKeywordCase,
     type AutocompleteKeywordCase,
@@ -1931,5 +1934,294 @@ describe('quoting identifiers that need it (issue #1260)', () => {
 
         expect(byLabel(suggestions, 'EMPLOYEES')?.insertText).toBe('EMPLOYEES');
         expect(byLabel(suggestions, 'audit_log')?.insertText).toBe('"audit_log"');
+    });
+});
+
+describe('cross-schema autocomplete', () => {
+    const schemaCaps = (overrides: Partial<DriverCapabilities> = {}): DriverCapabilities => ({
+        schemas: true,
+        views: true,
+        routines: false,
+        file_based: false,
+        folder_based: false,
+        identifier_quote: '"',
+        alter_primary_key: false,
+        sql_dialect: 'postgres',
+        ...overrides,
+    });
+
+    const createCursorModel = (before: string, after = '') => {
+        const word = before.match(/[A-Za-z0-9_]*$/)?.[0] ?? '';
+        return {
+            ...createMockModel(before + after, word),
+            getWordUntilPosition: vi.fn(() => ({
+                word,
+                startColumn: before.length - word.length + 1,
+                endColumn: before.length + 1,
+            })),
+        };
+    };
+
+    const runComplete = async ({
+        driver = schemaCaps(),
+        tables = [],
+        schema = 'public',
+        schemas,
+        database,
+        before,
+        after = '',
+    }: {
+        driver?: DriverCapabilities;
+        tables?: TableInfo[];
+        schema?: string | null;
+        schemas?: string[];
+        database?: string | null;
+        before: string;
+        after?: string;
+    }) => {
+        const monaco = createMockMonaco();
+        registerSqlAutocompleteImpl(
+            monaco as unknown as Parameters<typeof registerSqlAutocompleteImpl>[0],
+            'conn1',
+            tables,
+            schema,
+            driver,
+            autocompleteClient,
+            'match',
+            'postgresql',
+            {schemas, database, hasSchemas: driver.schemas},
+        );
+        const provider = monaco.languages.registerCompletionItemProvider.mock.calls[0][1];
+        return provider.provideCompletionItems(createCursorModel(before, after), {
+            lineNumber: 1,
+            column: before.length + 1,
+        });
+    };
+
+    beforeEach(async () => {
+        clearAutocompleteCache();
+        vi.clearAllMocks();
+        const {parseTablesFromQuery} = await import('@/utils/sqlAnalysis');
+        (parseTablesFromQuery as ReturnType<typeof vi.fn>).mockReturnValue(new Map());
+    });
+
+    it('offers active-schema tables unqualified, cross-schema tables qualified, and schemas in FROM', async () => {
+        const tables: TableInfo[] = [
+            {name: 'users', schema: 'public'},
+            {name: 'invoices', schema: 'billing'},
+            {name: 'Order Items', schema: 'Sales Analytics'},
+        ];
+        const result = await runComplete({
+            tables,
+            schema: 'public',
+            schemas: ['public', 'billing', 'Sales Analytics', 'empty_schema'],
+            before: 'SELECT * FROM ',
+        });
+
+        const byLabel = (label: string) =>
+            result.suggestions.find((s: {label: string}) => s.label === label);
+
+        expect(byLabel('users')).toMatchObject({
+            insertText: 'users',
+            detail: 'Table · public',
+            sortText: '1_0_users',
+        });
+        expect(byLabel('billing.invoices')).toMatchObject({
+            insertText: 'billing.invoices',
+            detail: 'Table · billing',
+            sortText: '1_1_invoices_billing',
+        });
+        expect(byLabel('Sales Analytics.Order Items')).toMatchObject({
+            insertText: '"Sales Analytics"."Order Items"',
+            filterText: 'Sales Analytics.Order Items',
+            detail: 'Table · Sales Analytics',
+        });
+        expect(byLabel('empty_schema')).toMatchObject({
+            insertText: 'empty_schema',
+            detail: 'Schema',
+            sortText: '1_2_empty_schema',
+        });
+    });
+
+    it('supports custom plugin capabilities with bracket quoting across schemas', async () => {
+        const mssqlPlugin = schemaCaps({
+            identifier_quote: '[',
+            sql_dialect: 'mssql',
+        });
+        const result = await runComplete({
+            driver: mssqlPlugin,
+            tables: [
+                {name: 'Orders', schema: 'dbo'},
+                {name: 'Audit Log', schema: 'Sales Ops'},
+            ],
+            schema: 'dbo',
+            schemas: ['dbo', 'Sales Ops'],
+            before: 'SELECT * FROM ',
+        });
+
+        const cross = result.suggestions.find(
+            (s: {label: string}) => s.label === 'Sales Ops.Audit Log',
+        );
+        expect(cross?.insertText).toBe('[Sales Ops].[Audit Log]');
+        const schemaItem = result.suggestions.find(
+            (s: {label: string; detail?: string}) =>
+                s.label === 'Sales Ops' && s.detail === 'Schema',
+        );
+        expect(schemaItem?.insertText).toBe('[Sales Ops]');
+    });
+
+    it('fetches tables on demand for unloaded known schemas when typing schema.', async () => {
+        vi.mocked(invoke).mockResolvedValueOnce([{name: 'invoices'}, {name: 'payments'}]);
+
+        const result = await runComplete({
+            tables: [{name: 'users', schema: 'public'}],
+            schema: 'public',
+            schemas: ['public', 'billing'],
+            database: 'app_db',
+            before: 'SELECT * FROM billing.',
+        });
+
+        expect(invoke).toHaveBeenCalledTimes(1);
+        expect(invoke).toHaveBeenCalledWith('get_tables', {
+            connectionId: 'conn1',
+            schema: 'billing',
+            database: 'app_db',
+        });
+        expect(result.suggestions.map((s: {label: string}) => s.label)).toEqual([
+            'invoices',
+            'payments',
+        ]);
+        expect(result.suggestions[0]?.detail).toBe('Table · billing');
+    });
+
+    it('does not fall back to get_columns when an unloaded known schema has no tables', async () => {
+        vi.mocked(invoke).mockResolvedValueOnce([]);
+
+        const result = await runComplete({
+            tables: [{name: 'users', schema: 'public'}],
+            schema: 'public',
+            schemas: ['public', 'empty_schema'],
+            before: 'SELECT * FROM empty_schema.',
+        });
+
+        expect(invoke).toHaveBeenCalledTimes(1);
+        expect(invoke).toHaveBeenCalledWith('get_tables', {
+            connectionId: 'conn1',
+            schema: 'empty_schema',
+        });
+        expect(result.suggestions).toEqual([]);
+    });
+
+    it('completes columns for quoted and unquoted schema.table. dot triggers and forwards database', async () => {
+        vi.mocked(invoke).mockResolvedValue([
+            {name: 'id', data_type: 'int4', is_pk: true},
+            {name: 'UnitPrice', data_type: 'numeric'},
+        ]);
+
+        const quotedResult = await runComplete({
+            tables: [{name: 'Order Items', schema: 'Sales Analytics'}],
+            schema: 'public',
+            database: 'analytics_db',
+            before: 'SELECT "Sales Analytics"."Order Items".',
+        });
+
+        expect(invoke).toHaveBeenCalledWith('get_columns', {
+            connectionId: 'conn1',
+            tableName: 'Order Items',
+            schema: 'Sales Analytics',
+            database: 'analytics_db',
+        });
+        expect(quotedResult.suggestions.map((s: {label: string}) => s.label)).toEqual([
+            'id',
+            'UnitPrice',
+        ]);
+        expect(quotedResult.suggestions[1]?.insertText).toBe('"UnitPrice"');
+    });
+
+    it('resolves cross-schema alias columns and prefers active schema for unqualified name collisions', async () => {
+        const {parseTablesFromQuery} = await import('@/utils/sqlAnalysis');
+        (parseTablesFromQuery as ReturnType<typeof vi.fn>).mockReturnValue(
+            new Map([
+                ['u', {name: 'users', qualifier: 'u'}],
+                ['i', {name: 'invoices', schema: 'billing', qualifier: 'i'}],
+            ]),
+        );
+
+        vi.mocked(invoke).mockImplementation(async (_cmd, args: unknown) => {
+            const req = args as {tableName: string; schema?: string};
+            if (req.tableName === 'users' && req.schema === 'public') {
+                return [{name: 'public_user_col', data_type: 'text'}];
+            }
+            if (req.tableName === 'users' && req.schema === 'billing') {
+                return [{name: 'billing_user_col', data_type: 'text'}];
+            }
+            if (req.tableName === 'invoices' && req.schema === 'billing') {
+                return [{name: 'invoice_total', data_type: 'numeric'}];
+            }
+            return [];
+        });
+
+        const tables: TableInfo[] = [
+            {name: 'users', schema: 'public'},
+            {name: 'users', schema: 'billing'},
+            {name: 'invoices', schema: 'billing'},
+        ];
+
+        const whereResult = await runComplete({
+            tables,
+            schema: 'public',
+            database: 'main_db',
+            before: 'SELECT * FROM users u JOIN billing.invoices i ON u.id = i.user_id WHERE ',
+        });
+
+        const labels = whereResult.suggestions.map((s: {label: string}) => s.label);
+        expect(labels).toContain('public_user_col');
+        expect(labels).toContain('invoice_total');
+        expect(labels).not.toContain('billing_user_col');
+
+        const invCol = whereResult.suggestions.find(
+            (s: {label: string}) => s.label === 'invoice_total',
+        );
+        expect(invCol?.detail).toBe('numeric — billing.invoices (i)');
+        expect(invoke).toHaveBeenCalledWith('get_columns', {
+            connectionId: 'conn1',
+            tableName: 'invoices',
+            schema: 'billing',
+            database: 'main_db',
+        });
+    });
+
+    it('caches schema tables, prefetches with bounded concurrency, and clears cache on clearAutocompleteCache', async () => {
+        vi.mocked(invoke).mockImplementation(async (_cmd, args: unknown) => {
+            const req = args as {schema: string};
+            if (req.schema === 'restricted') {
+                throw new Error('permission denied');
+            }
+            return [{name: `${req.schema}_table`}];
+        });
+
+        const onBatchLoaded = vi.fn();
+        await prefetchSchemaTables(
+            autocompleteClient,
+            'conn1',
+            ['s1', 'restricted', 's2', 's3', 's4'],
+            'db1',
+            {onBatchLoaded},
+        );
+
+        expect(onBatchLoaded).toHaveBeenCalledTimes(2);
+        expect(getCachedSchemaTables('conn1', 's1', 'db1')).toEqual([
+            {name: 's1_table', schema: 's1'},
+        ]);
+        expect(getCachedSchemaTables('conn1', 'restricted', 'db1')).toEqual([]);
+
+        // Subsequent lookup hits cache without re-invoking RPC
+        const callsBefore = vi.mocked(invoke).mock.calls.length;
+        await getSchemaTables(autocompleteClient, 'conn1', 's1', 'db1');
+        expect(vi.mocked(invoke).mock.calls.length).toBe(callsBefore);
+
+        clearAutocompleteCache('conn1');
+        expect(getCachedSchemaTables('conn1', 's1', 'db1')).toBeNull();
+        expect(getCachedSchemaTables('conn1', 'restricted', 'db1')).toBeNull();
     });
 });

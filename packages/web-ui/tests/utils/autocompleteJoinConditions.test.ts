@@ -234,7 +234,7 @@ const createModel = (value: string) => {
     };
 };
 
-type Call = {command: string; tableName?: string; schema?: string};
+type Call = {command: string; tableName?: string; schema?: string; database?: string};
 
 interface HarnessOptions {
     /** Foreign-key rows by table name, or by `schema.table` when the request names a schema. */
@@ -242,6 +242,7 @@ interface HarnessOptions {
     tables?: TableInfo[];
     driver?: Driver;
     schema?: string | null;
+    database?: string | null;
     /** Make every `get_foreign_keys` call fail, as a plugin without the method does. */
     failForeignKeys?: boolean;
     /**
@@ -266,9 +267,17 @@ const createHarness = (options: HarnessOptions = {}) => {
     const foreignKeys = options.foreignKeys ?? FOREIGN_KEYS;
     const calls: Call[] = [];
     const client = {
-        call: async (command: string, request: {tableName?: string; schema?: string}) => {
+        call: async (
+            command: string,
+            request: {tableName?: string; schema?: string; database?: string},
+        ) => {
             const tableName = request?.tableName ?? '';
-            calls.push({command, tableName, schema: request?.schema});
+            calls.push({
+                command,
+                tableName,
+                schema: request?.schema,
+                database: request?.database,
+            });
             if (command === 'get_columns') {
                 const delay = options.columnDelayMs?.[tableName];
                 if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
@@ -300,6 +309,8 @@ const createHarness = (options: HarnessOptions = {}) => {
         options.driver === undefined ? 'sqlite' : options.driver,
         client,
         options.keywordCase,
+        undefined,
+        options.database !== undefined ? {database: options.database} : undefined,
     );
     const provider = (
         monaco.languages.registerCompletionItemProvider.mock.calls as unknown as Array<
@@ -1125,6 +1136,25 @@ describe('join conditions from foreign keys', () => {
                         .map((c) => `${c.schema}.${c.tableName}`)
                         .sort(),
                 ).toEqual(['billing.invoices', 'public.customers']);
+            });
+
+            it('forwards database scope when resolving cross-schema foreign keys', async () => {
+                const harness = createHarness({
+                    tables,
+                    driver: postgres,
+                    schema: 'public',
+                    database: 'analytics_db',
+                    foreignKeys: key('public'),
+                });
+                const suggestions = await harness.complete(
+                    'SELECT * FROM billing.invoices i JOIN customers c ON ',
+                );
+                expect(conditions(suggestions)).toEqual(['c.id = i.customer_id']);
+                expect(
+                    harness.calls
+                        .filter((c) => c.command === 'get_foreign_keys')
+                        .map((c) => c.database),
+                ).toEqual(['analytics_db', 'analytics_db']);
             });
         });
     });

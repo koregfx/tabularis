@@ -3,6 +3,12 @@ import type {TableInfo} from '@/contexts/DatabaseContext';
 import type {DriverCapabilities, PluginManifest} from '@/types/plugins';
 import type {TypedCommandCaller} from '@/api/contract';
 import type {ForeignKey} from '@/types/schema';
+import {
+    buildQualifiedTableInsert,
+    MAX_SCHEMA_PREFETCH_CONCURRENCY,
+    matchQualifiedDot,
+    resolveTableInScope,
+} from './autocompleteSchemas';
 import {getQuoteChar, quoteIdentifier, quoteIdentifierIfNeeded} from './identifiers';
 import {
     buildJoinConditions,
@@ -82,9 +88,15 @@ interface CachedForeignKeys {
     ttl: number;
 }
 
+interface CachedSchemaTables {
+    data: TableInfo[];
+    timestamp: number;
+    ttl: number;
+}
+
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 const NEGATIVE_CACHE_TTL = 30 * 1000; // 30 s for empty results (structurally empty table/view)
-const MAX_CACHE_ENTRIES = 50; // Limit total cached tables
+const MAX_CACHE_ENTRIES = 200; // Limit total cached tables across schemas
 // Limit parallel metadata fetches per completion to prevent memory spikes
 const MAX_PARALLEL_FETCHES = 5;
 /**
@@ -96,6 +108,8 @@ const MAX_PARALLEL_FETCHES = 5;
 export const FOREIGN_KEY_WAIT_MS = 150;
 const columnsCache = new Map<string, CachedColumns>();
 const foreignKeysCache = new Map<string, CachedForeignKeys>();
+const schemaTablesCache = new Map<string, CachedSchemaTables>();
+const schemaTablesLookups = new Map<string, Promise<TableInfo[]>>();
 
 /** A table's foreign keys, cached or still being read, and when the read began. */
 interface ForeignKeyLookup {
@@ -246,6 +260,112 @@ export const getTableColumns = async (
     }
 };
 
+const schemaTablesCacheKey = (
+    connectionId: string,
+    schema: string,
+    database?: string | null,
+): string => (database ? `${connectionId}:${database}:${schema}` : `${connectionId}:${schema}`);
+
+/**
+ * Returns cached tables for a schema when a fresh cache entry exists, or `null`.
+ */
+export const getCachedSchemaTables = (
+    connectionId: string,
+    schema: string,
+    database?: string | null,
+): TableInfo[] | null => {
+    if (!connectionId || !schema) return null;
+    const cacheKey = schemaTablesCacheKey(connectionId, schema, database);
+    const cached = schemaTablesCache.get(cacheKey);
+    if (!cached || Date.now() - cached.timestamp >= cached.ttl) return null;
+    return cached.data;
+};
+
+const fetchSchemaTables = async (
+    client: TypedCommandCaller,
+    connectionId: string,
+    schema: string,
+    database?: string | null,
+): Promise<{data: TableInfo[]; ttl: number}> => {
+    try {
+        const rows = await client.call('get_tables', {
+            connectionId,
+            schema,
+            ...(database ? {database} : {}),
+        });
+        const data = Array.isArray(rows)
+            ? rows.map((table) => (table.schema ? table : {...table, schema}))
+            : [];
+        return {data, ttl: data.length > 0 ? CACHE_TTL : NEGATIVE_CACHE_TTL};
+    } catch (e) {
+        console.warn(`Failed to fetch tables for autocomplete schema: ${schema}`, e);
+        return {data: [], ttl: NEGATIVE_CACHE_TTL};
+    }
+};
+
+/**
+ * Fetches and caches the tables of a single schema via `get_tables`,
+ * deduplicating concurrent requests for the same `(connectionId, database, schema)`.
+ */
+export const getSchemaTables = async (
+    client: TypedCommandCaller,
+    connectionId: string,
+    schema: string,
+    database?: string | null,
+): Promise<TableInfo[]> => {
+    if (!connectionId || !schema) return [];
+
+    const cacheKey = schemaTablesCacheKey(connectionId, schema, database);
+    const cached = getCachedSchemaTables(connectionId, schema, database);
+    if (cached !== null) return cached;
+
+    const running = schemaTablesLookups.get(cacheKey);
+    if (running) return running;
+
+    let lookup: Promise<TableInfo[]> | null = null;
+    const pending = fetchSchemaTables(client, connectionId, schema, database).then(
+        ({data, ttl}) => {
+            if (lookup && schemaTablesLookups.get(cacheKey) === lookup) {
+                schemaTablesLookups.delete(cacheKey);
+                schemaTablesCache.set(cacheKey, {data, timestamp: Date.now(), ttl});
+                cleanupCache(schemaTablesCache);
+            }
+            return data;
+        },
+    );
+    lookup = pending;
+    schemaTablesLookups.set(cacheKey, pending);
+    return pending;
+};
+
+/**
+ * Prefetches table listings for multiple schemas with bounded concurrency.
+ * Stops early if `options.signal` aborts and invokes `options.onBatchLoaded`
+ * after each completed batch so autocomplete can refresh incrementally.
+ */
+export const prefetchSchemaTables = async (
+    client: TypedCommandCaller,
+    connectionId: string,
+    schemas: readonly string[],
+    database?: string | null,
+    options?: {
+        signal?: AbortSignal;
+        onBatchLoaded?: () => void;
+    },
+): Promise<void> => {
+    if (!connectionId || schemas.length === 0) return;
+
+    for (let i = 0; i < schemas.length; i += MAX_SCHEMA_PREFETCH_CONCURRENCY) {
+        if (options?.signal?.aborted) return;
+        const batch = schemas.slice(i, i + MAX_SCHEMA_PREFETCH_CONCURRENCY);
+        await Promise.all(
+            batch.map((schemaName) => getSchemaTables(client, connectionId, schemaName, database)),
+        );
+        if (options?.signal?.aborted) return;
+        options?.onBatchLoaded?.();
+    }
+};
+
 /**
  * One `get_foreign_keys` call: the rows, to keep for the full TTL ("no foreign
  * keys" is the usual answer), or none with the short TTL when the call failed.
@@ -257,12 +377,14 @@ const fetchForeignKeys = async (
     connectionId: string,
     tableName: string,
     schema?: string | null,
+    database?: string | null,
 ): Promise<{data: ForeignKey[]; ttl: number}> => {
     try {
         const rows = await client.call('get_foreign_keys', {
             connectionId,
             tableName,
             ...(schema ? {schema} : {}),
+            ...(database ? {database} : {}),
         });
         return {data: Array.isArray(rows) ? rows : [], ttl: CACHE_TTL};
     } catch (e) {
@@ -280,8 +402,9 @@ const lookUpForeignKeys = (
     connectionId: string,
     tableName: string,
     schema?: string | null,
+    database?: string | null,
 ): ForeignKeyLookup => {
-    const cacheKey = tableCacheKey(connectionId, tableName, schema);
+    const cacheKey = tableCacheKey(connectionId, tableName, schema, database);
     const cached = foreignKeysCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < cached.ttl) {
         return {rows: Promise.resolve(cached.data), startedAt: cached.timestamp};
@@ -291,16 +414,18 @@ const lookUpForeignKeys = (
 
     const lookup: ForeignKeyLookup = {
         startedAt: Date.now(),
-        rows: fetchForeignKeys(client, connectionId, tableName, schema).then(({data, ttl}) => {
-            // A cache clear while the driver was answering has forgotten this
-            // lookup: what came back may describe the schema before the clear.
-            if (foreignKeyLookups.get(cacheKey) === lookup) {
-                foreignKeyLookups.delete(cacheKey);
-                foreignKeysCache.set(cacheKey, {data, timestamp: Date.now(), ttl});
-                cleanupCache(foreignKeysCache);
-            }
-            return data;
-        }),
+        rows: fetchForeignKeys(client, connectionId, tableName, schema, database).then(
+            ({data, ttl}) => {
+                // A cache clear while the driver was answering has forgotten this
+                // lookup: what came back may describe the schema before the clear.
+                if (foreignKeyLookups.get(cacheKey) === lookup) {
+                    foreignKeyLookups.delete(cacheKey);
+                    foreignKeysCache.set(cacheKey, {data, timestamp: Date.now(), ttl});
+                    cleanupCache(foreignKeysCache);
+                }
+                return data;
+            },
+        ),
     };
     foreignKeyLookups.set(cacheKey, lookup);
     return lookup;
@@ -327,7 +452,13 @@ const withinWait = <T>(pending: Promise<T>, startedAt: number): Promise<T | null
 // schema changed). Lookups still running are forgotten with it, so that their
 // answer is not cached afterwards.
 export const clearAutocompleteCache = (connectionId?: string) => {
-    for (const cache of [columnsCache, foreignKeysCache, foreignKeyLookups]) {
+    for (const cache of [
+        columnsCache,
+        foreignKeysCache,
+        foreignKeyLookups,
+        schemaTablesCache,
+        schemaTablesLookups,
+    ]) {
         if (connectionId) {
             const keysToDelete = Array.from(cache.keys()).filter((key) =>
                 key.startsWith(`${connectionId}:`),
@@ -443,24 +574,8 @@ const findJoinOperands = (
     const earlier = physical.filter((entry) => entry !== joined);
     if (!joined || earlier.length === 0) return null;
 
-    const resolveTable = (ref: ParsedTableRef): TableInfo => {
-        const named = tables.filter(
-            (t) =>
-                t.name.toLowerCase() === ref.name.toLowerCase() &&
-                (!ref.schema || t.schema?.toLowerCase() === ref.schema.toLowerCase()),
-        );
-        // Names that differ only by case can be two tables (PostgreSQL's
-        // `orders` and `"Orders"`). The parsed name is lowercased unless it was
-        // quoted, so a table with exactly that name is the one the query means.
-        const exact = named.filter((t) => t.name === ref.name);
-        const candidates = exact.length > 0 ? exact : named;
-        // An unqualified name can be loaded from several schemas or databases;
-        // the query itself resolves it in the default one.
-        return (
-            candidates.find((t) => !t.schema || t.schema === defaultSchema) ??
-            candidates[0] ?? {name: ref.name, schema: ref.schema}
-        );
-    };
+    const resolveTable = (ref: ParsedTableRef): TableInfo =>
+        resolveTableInScope(tables, ref.name, ref.schema, defaultSchema)[0];
 
     // When the fetch cap cuts the list, the tables nearest the join stay.
     return [joined, ...earlier.slice(1 - MAX_PARALLEL_FETCHES)].map(([alias, ref]) => ({
@@ -476,6 +591,15 @@ export const disposeSqlAutocomplete = (): void => {
     sqlCompletionProvider = null;
 };
 
+export interface SqlAutocompleteOptions {
+    /** Known schemas on the connection (for schema suggestions and on-demand `schema.` completion). */
+    schemas?: readonly string[];
+    /** Database scope for schema-based multi-db connections (forwarded to metadata RPCs). */
+    database?: string | null;
+    /** Whether the active driver supports schemas (`capabilities.schemas === true`). */
+    hasSchemas?: boolean;
+}
+
 export const registerSqlAutocomplete = (
     monaco: Monaco,
     connectionId: string | null,
@@ -485,7 +609,33 @@ export const registerSqlAutocomplete = (
     client?: TypedCommandCaller,
     keywordCase: AutocompleteKeywordCase = 'match',
     driverId?: string | null,
+    options?: SqlAutocompleteOptions,
 ) => {
+    const database = options?.database ?? null;
+    const driverCapabilities =
+        typeof driver === 'object' && driver !== null
+            ? 'capabilities' in driver
+                ? driver.capabilities
+                : driver
+            : null;
+    const hasSchemas = options?.hasSchemas ?? driverCapabilities?.schemas === true;
+    const knownSchemas = (() => {
+        const seen = new Set<string>();
+        const list: string[] = [];
+        const add = (value: string | null | undefined) => {
+            if (!value) return;
+            const lower = value.toLowerCase();
+            if (seen.has(lower)) return;
+            seen.add(lower);
+            list.push(value);
+        };
+        for (const s of options?.schemas ?? []) add(s);
+        if (hasSchemas) {
+            for (const t of tables) add(t.schema);
+        }
+        return list;
+    })();
+
     // Declared `sql_syntax` keywords and functions join the shared list.
     const keywords = syntaxKeywords(
         SQL_KEYWORDS,
@@ -666,12 +816,10 @@ export const registerSqlAutocomplete = (
                     : new Map([...(outerAliases ?? []), ...(scopedAliases ?? [])]);
 
             // ============================================
-            // 1. DOT TRIGGER (table.column, alias.column, or db.table.column)
+            // 1. DOT TRIGGER (table.column, alias.column, or schema.table.column)
             // ============================================
-            // Try qualified (db.table.) first, then simple (table.)
-            const qualifiedDotMatch = textBeforeIdentifier.match(
-                /`?([a-zA-Z0-9_]+)`?\.`?([a-zA-Z0-9_]+)`?\.([a-zA-Z0-9_]*)$/,
-            );
+            // Try qualified (schema.table.) first, then simple (table.)
+            const qualifiedDotMatch = matchQualifiedDot(textBeforeIdentifier);
             // Parse quoted aliases first: the unquoted pattern would otherwise
             // incorrectly extract only the final word of "My CTE".
             const quotedDotMatch = qualifiedDotMatch
@@ -700,9 +848,26 @@ export const registerSqlAutocomplete = (
                 if ((simpleDotMatch || quotedDotMatch) && suggestionKinds.tables) {
                     const namespace = (simpleDotMatch?.[1] ?? quotedAlias).toLowerCase();
                     const partialTable = simpleDotMatch?.[2] ?? quotedDotMatch?.[4] ?? '';
-                    const namespaceTables = tables.filter(
+                    let namespaceTables = tables.filter(
                         (table) => table.schema?.toLowerCase() === namespace,
                     );
+
+                    if (namespaceTables.length === 0) {
+                        const matchedSchema = knownSchemas.find(
+                            (s) => s.toLowerCase() === namespace,
+                        );
+                        if (matchedSchema) {
+                            namespaceTables = await getSchemaTables(
+                                client,
+                                connectionId,
+                                matchedSchema,
+                                database,
+                            );
+                            if (namespaceTables.length === 0) {
+                                return {suggestions: []};
+                            }
+                        }
+                    }
 
                     if (namespaceTables.length > 0) {
                         const tableRange = {
@@ -715,7 +880,7 @@ export const registerSqlAutocomplete = (
                             suggestions: namespaceTables.map((table) => ({
                                 label: table.name,
                                 kind: monaco.languages.CompletionItemKind.Class,
-                                detail: `Table · ${table.schema}`,
+                                detail: `Table · ${table.schema ?? namespace}`,
                                 ...buildIdentifierInsert(table.name, tableRange),
                                 sortText: `1_${table.name}`,
                             })),
@@ -727,14 +892,13 @@ export const registerSqlAutocomplete = (
                 let partialColumn: string;
 
                 if (qualifiedDotMatch) {
-                    const dbName = qualifiedDotMatch[1].toLowerCase();
-                    const tblName = qualifiedDotMatch[2].toLowerCase();
-                    partialColumn = qualifiedDotMatch[3];
-                    const found = tables.find(
-                        (t) =>
-                            t.name.toLowerCase() === tblName && t.schema?.toLowerCase() === dbName,
+                    partialColumn = qualifiedDotMatch.partialColumn;
+                    dotTables = resolveTableInScope(
+                        tables,
+                        qualifiedDotMatch.table,
+                        qualifiedDotMatch.schema,
+                        hasSchemas ? schema : null,
                     );
-                    dotTables = found ? [found] : [{name: tblName, schema: dbName}];
                 } else {
                     const typedName = (simpleDotMatch?.[1] ?? quotedAlias).toLowerCase();
                     partialColumn = simpleDotMatch?.[2] ?? quotedDotMatch?.[4] ?? '';
@@ -763,25 +927,27 @@ export const registerSqlAutocomplete = (
                         };
                     }
                     if (aliasRef) {
-                        const found = tables.find(
-                            (t) =>
-                                t.name.toLowerCase() === aliasRef.name.toLowerCase() &&
-                                (!aliasRef.schema ||
-                                    t.schema?.toLowerCase() === aliasRef.schema.toLowerCase()),
+                        dotTables = resolveTableInScope(
+                            tables,
+                            aliasRef.name,
+                            aliasRef.schema,
+                            hasSchemas ? schema : null,
                         );
-                        dotTables = found
-                            ? [found]
-                            : [{name: aliasRef.name, schema: aliasRef.schema}];
                     } else {
-                        // Unqualified: collect every loaded table with this name across all schemas
-                        const matches = tables.filter((t) => t.name.toLowerCase() === typedName);
-                        dotTables = matches.length > 0 ? matches : [{name: typedName}];
+                        // Unqualified: prefer the active schema when schema-capable,
+                        // otherwise collect matches across loaded schemas/databases.
+                        dotTables = resolveTableInScope(
+                            tables,
+                            typedName,
+                            undefined,
+                            hasSchemas ? schema : null,
+                        );
                     }
                 }
 
                 const colArrays = await Promise.all(
                     dotTables.map((t) =>
-                        getTableColumns(client, connectionId, t.name, t.schema ?? schema),
+                        getTableColumns(client, connectionId, t.name, t.schema ?? schema, database),
                     ),
                 );
                 const seen = new Set<string>();
@@ -831,7 +997,13 @@ export const registerSqlAutocomplete = (
                     : null;
             const joinRequestedAt = Date.now();
             const joinLookups = (joinOperands ?? []).map(({table}) =>
-                lookUpForeignKeys(client, connectionId, table.name, table.schema ?? schema),
+                lookUpForeignKeys(
+                    client,
+                    connectionId,
+                    table.name,
+                    table.schema ?? schema,
+                    database,
+                ),
             );
 
             // ============================================
@@ -887,22 +1059,11 @@ export const registerSqlAutocomplete = (
                     return seenRefs.has(key) ? false : (seenRefs.add(key), true);
                 });
 
-                // For qualified refs (schema known) find the exact table; for unqualified refs
-                // expand to ALL loaded tables with that name so every selected DB is covered.
-                const matchingTables: TableInfo[] = uniqueRefs.flatMap((ref) => {
-                    if (ref.schema) {
-                        const found = tables.find(
-                            (t) =>
-                                t.name.toLowerCase() === ref.name.toLowerCase() &&
-                                t.schema?.toLowerCase() === ref.schema!.toLowerCase(),
-                        );
-                        return found ? [found] : [ref as TableInfo];
-                    }
-                    const found = tables.filter(
-                        (t) => t.name.toLowerCase() === ref.name.toLowerCase(),
-                    );
-                    return found.length > 0 ? found : [ref as TableInfo];
-                });
+                // For qualified refs (schema known) resolve in that schema; for unqualified refs,
+                // prefer active schema when schema-capable, otherwise cover all loaded namespaces.
+                const matchingTables: TableInfo[] = uniqueRefs.flatMap((ref) =>
+                    resolveTableInScope(tables, ref.name, ref.schema, hasSchemas ? schema : null),
+                );
 
                 // The nearest table (the one being joined in ON, the primary FROM table
                 // in WHERE, ...) goes first: it wins the label dedupe below for shared
@@ -933,7 +1094,7 @@ export const registerSqlAutocomplete = (
 
                 const results = await Promise.all(
                     matchingTables.map((t) =>
-                        getTableColumns(client, connectionId, t.name, t.schema ?? schema),
+                        getTableColumns(client, connectionId, t.name, t.schema ?? schema, database),
                     ),
                 );
 
@@ -954,6 +1115,9 @@ export const registerSqlAutocomplete = (
                             for (const [alias, ref] of scopedAliases.entries()) {
                                 if (
                                     ref.name.toLowerCase() === table.name.toLowerCase() &&
+                                    (!ref.schema ||
+                                        !table.schema ||
+                                        ref.schema.toLowerCase() === table.schema.toLowerCase()) &&
                                     alias !== table.name.toLowerCase()
                                 ) {
                                     aliasHint = ` (${alias})`;
@@ -961,10 +1125,18 @@ export const registerSqlAutocomplete = (
                                 }
                             }
 
+                            const isCrossSchemaTable =
+                                hasSchemas &&
+                                Boolean(table.schema) &&
+                                (!schema || table.schema!.toLowerCase() !== schema.toLowerCase());
+                            const tableDisplay = isCrossSchemaTable
+                                ? `${table.schema}.${table.name}`
+                                : table.name;
+
                             contextColumnSuggestions.push({
                                 label: col.label,
                                 kind: monaco.languages.CompletionItemKind.Field,
-                                detail: `${col.detail} — ${table.name}${aliasHint}`,
+                                detail: `${col.detail} — ${tableDisplay}${aliasHint}`,
                                 ...buildIdentifierInsert(col.label, range),
                                 sortText: `${sortPrefix}${col.label}`,
                             });
@@ -1002,17 +1174,51 @@ export const registerSqlAutocomplete = (
                 : [];
 
             // ============================================
-            // 4. TABLE SUGGESTIONS
+            // 4. TABLE & SCHEMA SUGGESTIONS
             // ============================================
             const tableSuggestions = suggestionKinds.tables
-                ? tables.map((t) => ({
-                      label: t.name,
-                      kind: monaco.languages.CompletionItemKind.Class,
-                      detail: 'Table',
-                      ...buildIdentifierInsert(t.name, range),
-                      sortText: `1_${t.name}`,
-                  }))
+                ? tables.map((t) => {
+                      const isCrossSchema =
+                          hasSchemas &&
+                          Boolean(t.schema) &&
+                          (!schema || t.schema!.toLowerCase() !== schema.toLowerCase());
+                      if (isCrossSchema && t.schema) {
+                          return {
+                              label: `${t.schema}.${t.name}`,
+                              kind: monaco.languages.CompletionItemKind.Class,
+                              detail: `Table · ${t.schema}`,
+                              ...buildQualifiedTableInsert(
+                                  t.schema,
+                                  t.name,
+                                  driver,
+                                  range,
+                                  textUntilPosition,
+                                  openQuoteColumn,
+                                  charAt,
+                              ),
+                              sortText: `1_1_${t.name}_${t.schema}`,
+                          };
+                      }
+                      return {
+                          label: t.name,
+                          kind: monaco.languages.CompletionItemKind.Class,
+                          detail: hasSchemas && t.schema ? `Table · ${t.schema}` : 'Table',
+                          ...buildIdentifierInsert(t.name, range),
+                          sortText: hasSchemas ? `1_0_${t.name}` : `1_${t.name}`,
+                      };
+                  })
                 : [];
+
+            const schemaSuggestions =
+                suggestionKinds.tables && knownSchemas.length > 0
+                    ? knownSchemas.map((schemaName) => ({
+                          label: schemaName,
+                          kind: monaco.languages.CompletionItemKind?.Module ?? 8,
+                          detail: 'Schema',
+                          ...buildIdentifierInsert(schemaName, range),
+                          sortText: `1_2_${schemaName}`,
+                      }))
+                    : [];
 
             // ============================================
             // 5. SNIPPET SUGGESTIONS
@@ -1081,7 +1287,13 @@ export const registerSqlAutocomplete = (
                 const keyColumns = await Promise.all(
                     keyed.map((table) =>
                         withinWait(
-                            getTableColumns(client, connectionId, table.name, table.schema),
+                            getTableColumns(
+                                client,
+                                connectionId,
+                                table.name,
+                                table.schema,
+                                database,
+                            ),
                             joinRequestedAt,
                         ),
                     ),
@@ -1111,6 +1323,7 @@ export const registerSqlAutocomplete = (
                     ...snippetSuggestions,
                     ...contextColumnSuggestions,
                     ...tableSuggestions,
+                    ...schemaSuggestions,
                     ...keywordSuggestions,
                 ],
                 // See needsKeywordCaseRetrigger: re-query on the first typed letter.
