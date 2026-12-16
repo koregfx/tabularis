@@ -3,6 +3,9 @@ import {isTextCompositionKeyEvent} from '@/utils/keyboardEvents';
 
 const modalStack: symbol[] = [];
 
+/** Returns true when any modal or dialog registered with `useEscapeKey` is open. */
+export const hasOpenModal = (): boolean => modalStack.length > 0;
+
 export const useEscapeKey = (isOpen: boolean, onClose: () => void) => {
     const id = useRef(Symbol());
     // The latest callback, read when Escape is pressed. Re-registering on every

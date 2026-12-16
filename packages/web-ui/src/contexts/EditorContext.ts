@@ -57,7 +57,11 @@ export interface EditorContextType {
      */
     updateResultEntry: (tabId: string, entryId: string, partial: Partial<QueryResultEntry>) => void;
     /** Preview switches do not change MRU history until the selection is committed. */
-    setActiveTabId: (id: string, options?: {preview?: boolean}) => void;
+    setActiveTabId: (id: string, options?: {preview?: boolean; connectionId?: string}) => void;
+    /** Returns true when the given connection currently has `tabId` open in memory. */
+    hasOpenTab?: (connectionId: string, tabId: string) => boolean;
+    /** Returns true while `tabId` on `connectionId` is only active as a transient switcher preview. */
+    isTabPreviewing?: (connectionId: string, tabId: string) => boolean;
     getRecentTabIds: () => string[];
     getSchema: (
         connectionId: string,

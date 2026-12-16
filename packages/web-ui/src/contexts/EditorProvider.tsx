@@ -45,6 +45,7 @@ export const EditorProvider = ({children}: {children: ReactNode}) => {
     const {activeConnectionId} = useDatabase();
     const [tabs, setTabs] = useState<Tab[]>([]);
     const [activeTabIds, setActiveTabIds] = useState<Record<string, string>>({});
+    const [previewingTabIds, setPreviewingTabIds] = useState<Record<string, string | null>>({});
     const [isLoading, setIsLoading] = useState(true);
     const loadedConnectionIdRef = useRef<string | null>(null);
     const recentTabs = useRef<Record<string, string[]>>({});
@@ -322,20 +323,36 @@ export const EditorProvider = ({children}: {children: ReactNode}) => {
     const activeTabId = activeConnectionId ? activeTabIds[activeConnectionId] || null : null;
 
     const setActiveTabId = useCallback(
-        (id: string, options?: {preview?: boolean}) => {
-            if (activeConnectionId && id) {
-                previewTabs.current[activeConnectionId] = options?.preview ? id : null;
+        (id: string, options?: {preview?: boolean; connectionId?: string}) => {
+            const targetConnectionId = options?.connectionId ?? activeConnectionId;
+            if (targetConnectionId && id) {
+                const nextPreview = options?.preview ? id : null;
+                previewTabs.current[targetConnectionId] = nextPreview;
+                setPreviewingTabIds((prev) =>
+                    prev[targetConnectionId] === nextPreview
+                        ? prev
+                        : {...prev, [targetConnectionId]: nextPreview},
+                );
                 if (!options?.preview) {
-                    const history = recentTabs.current[activeConnectionId] ?? [];
-                    recentTabs.current[activeConnectionId] = [
+                    const history = recentTabs.current[targetConnectionId] ?? [];
+                    recentTabs.current[targetConnectionId] = [
                         id,
                         ...history.filter((entry) => entry !== id),
                     ];
                 }
-                setActiveTabIds((prev) => ({...prev, [activeConnectionId]: id}));
+                setActiveTabIds((prev) => ({...prev, [targetConnectionId]: id}));
             }
         },
         [activeConnectionId],
+    );
+
+    const hasOpenTab = useCallback((connectionId: string, tabId: string) => {
+        return tabsRef.current.some((tab) => tab.connectionId === connectionId && tab.id === tabId);
+    }, []);
+
+    const isTabPreviewing = useCallback(
+        (connectionId: string, tabId: string) => previewingTabIds[connectionId] === tabId,
+        [previewingTabIds],
     );
 
     const getRecentTabIds = useCallback(() => {
@@ -703,6 +720,8 @@ export const EditorProvider = ({children}: {children: ReactNode}) => {
             setTabPinned: pinTab,
             updateResultEntry,
             setActiveTabId,
+            hasOpenTab,
+            isTabPreviewing,
             getRecentTabIds,
             closeAllTabs,
             closeOtherTabs,
@@ -725,6 +744,8 @@ export const EditorProvider = ({children}: {children: ReactNode}) => {
             pinTab,
             updateResultEntry,
             setActiveTabId,
+            hasOpenTab,
+            isTabPreviewing,
             getRecentTabIds,
             closeAllTabs,
             closeOtherTabs,

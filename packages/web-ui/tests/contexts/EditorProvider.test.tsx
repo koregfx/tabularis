@@ -1381,4 +1381,76 @@ describe('EditorProvider reopen closed tab across connections (#866)', () => {
         expect(restoredId).toBe(closedId);
         expect(result.current.activeTabId).toBe(closedId);
     });
+
+    it('supports hasOpenTab, isTabPreviewing, and cross-connection setActiveTabId', async () => {
+        const conn = {current: 'conn-1'};
+        const client = new TabularisClient(new TauriTransport());
+        const wrapper = ({children}: {children: React.ReactNode}) =>
+            React.createElement(
+                DatabaseContext.Provider,
+                {
+                    value: {
+                        activeConnectionId: conn.current,
+                        activeDriver: 'mysql',
+                        activeTable: null,
+                        activeConnectionName: 'Test Connection',
+                        activeDatabaseName: 'testdb',
+                        tables: [],
+                        isLoadingTables: false,
+                        connect: vi.fn(),
+                        disconnect: vi.fn(),
+                        setActiveTable: vi.fn(),
+                        refreshTables: vi.fn(),
+                    },
+                },
+                React.createElement(
+                    TabularisClientProvider,
+                    {client},
+                    React.createElement(EditorProvider, null, children),
+                ),
+            );
+
+        const {result, rerender} = renderHook(() => useEditor(), {wrapper});
+
+        await waitFor(() => expect(result.current.tabs).toHaveLength(1));
+        const conn1FirstTab = result.current.tabs[0].id;
+        let conn1SecondTab = '';
+        act(() => {
+            conn1SecondTab = result.current.addTab({title: 'Second'});
+        });
+        expect(result.current.activeTabId).toBe(conn1SecondTab);
+        expect(result.current.hasOpenTab?.('conn-1', conn1FirstTab)).toBe(true);
+        expect(result.current.hasOpenTab?.('conn-1', 'missing-tab')).toBe(false);
+
+        // Previewing marks the tab as transient until committed.
+        act(() => {
+            result.current.setActiveTabId(conn1FirstTab, {preview: true});
+        });
+        expect(result.current.isTabPreviewing?.('conn-1', conn1FirstTab)).toBe(true);
+        act(() => {
+            result.current.setActiveTabId(conn1FirstTab);
+        });
+        expect(result.current.isTabPreviewing?.('conn-1', conn1FirstTab)).toBe(false);
+
+        // Switch to conn-2, then verify conn-1 tab checks and cross-connection setActiveTabId.
+        conn.current = 'conn-2';
+        rerender();
+        await waitFor(() =>
+            expect(result.current.tabs.some((t) => t.connectionId === 'conn-2')).toBe(true),
+        );
+        expect(result.current.hasOpenTab?.('conn-1', conn1SecondTab)).toBe(true);
+
+        act(() => {
+            result.current.setActiveTabId(conn1SecondTab, {connectionId: 'conn-1'});
+        });
+
+        conn.current = 'conn-1';
+        rerender();
+        expect(result.current.activeTabId).toBe(conn1SecondTab);
+
+        act(() => {
+            result.current.closeTab(conn1SecondTab);
+        });
+        expect(result.current.hasOpenTab?.('conn-1', conn1SecondTab)).toBe(false);
+    });
 });
