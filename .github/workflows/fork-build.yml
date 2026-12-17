@@ -1,0 +1,217 @@
+name: Fork Build
+
+on:
+  push:
+    branches:
+      - build/combined-preview
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: windows-x64
+            runs_on: windows-2025
+          - artifact: linux-x64
+            runs_on: ubuntu-24.04
+            container: "ubuntu:22.04"
+
+    runs-on: ${{ matrix.runs_on }}
+    container: ${{ matrix.container }}
+    steps:
+      - name: Install Ubuntu build dependencies
+        if: matrix.container
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          for attempt in 1 2 3; do
+            if apt-get --error-on=any update && apt-get install -y \
+              git ca-certificates curl libatomic1 \
+              build-essential wget file libssl-dev libgtk-3-dev \
+              libayatana-appindicator3-dev librsvg2-dev libfuse2 \
+              libsoup-3.0-dev libwebkit2gtk-4.1-dev patchelf xdg-utils \
+              gstreamer1.0-plugins-base gstreamer1.0-plugins-bad \
+              fonts-noto-color-emoji pkg-config unzip; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            echo "APT attempt $attempt failed. Retrying in 15 seconds."
+            sleep 15
+          done
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: "pnpm"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - name: Patch AppImage bundling to strip bundled libwayland (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p ~/.cache/tauri
+          curl -fsSL https://raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh \
+            -o ~/.cache/tauri/linuxdeploy-plugin-gtk.sh
+          cat >> ~/.cache/tauri/linuxdeploy-plugin-gtk.sh <<'EOF'
+
+          # tabularis #423: libwayland must come from the host, never bundled.
+          find "$APPDIR" -name 'libwayland-*.so*' -delete
+          EOF
+          chmod +x ~/.cache/tauri/linuxdeploy-plugin-gtk.sh
+
+      - name: Normalize AppRun source permissions (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.cache/tauri
+          curl -fsSL https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 \
+            -o ~/.cache/tauri/AppRun-x86_64
+          printf '%s  %s\n' \
+            'f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f' \
+            "$HOME/.cache/tauri/AppRun-x86_64" | sha256sum --check --status
+          chmod 0755 ~/.cache/tauri/AppRun-x86_64
+          test "$(stat -c '%a' ~/.cache/tauri/AppRun-x86_64)" = "755"
+
+      - name: Disable updater artifacts for unsigned fork build
+        shell: bash
+        run: |
+          node -e "const fs=require('fs');const f='src-tauri/tauri.conf.json';const c=JSON.parse(fs.readFileSync(f,'utf8'));c.bundle.createUpdaterArtifacts=false;fs.writeFileSync(f, JSON.stringify(c, null, 2)+'\n');"
+
+      - name: Build unsigned bundles
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_OPTIONS: --max-old-space-size=4096
+        with:
+          tauriScript: pnpm tauri
+
+      - name: Verify final stable AppImage executable permissions (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          if [ "${#images[@]}" -eq 0 ]; then
+            echo "::error::Stable Linux build produced no AppImage"
+            exit 1
+          fi
+          for image in "${images[@]}"; do
+            image="$(realpath "$image")"
+            chmod u+x "$image"
+            extract_dir="$(mktemp -d)"
+            (
+              cd "$extract_dir"
+              "$image" --appimage-extract >/dev/null
+              if [ ! -f squashfs-root/AppRun.wrapped ]; then
+                echo "::error::Stable AppImage is missing AppRun.wrapped"
+                exit 1
+              fi
+              broken="$(find squashfs-root -type f -perm /100 ! -perm /001 -print)"
+              if [ -n "$broken" ]; then
+                printf "::error::AppImage contains non-world-executable files:\n%s\n" "$broken"
+                exit 1
+              fi
+              mode="$(stat -c '%a' squashfs-root/AppRun.wrapped)"
+              echo "Verified AppRun.wrapped mode $mode in $(basename "$image")"
+            )
+            rm -rf "$extract_dir"
+          done
+
+      - name: Verify packaged Web UI (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(find src-tauri/target -path '*/bundle/deb/*.deb' -print -quit)
+          appimage=$(find src-tauri/target -path '*/bundle/appimage/*.AppImage' -print -quit)
+          test -n "$deb"
+          test -n "$appimage"
+          scripts/web/verify-linux-web-package.sh assets "$deb"
+          scripts/web/verify-linux-web-package.sh assets "$appimage"
+
+      - name: Smoke-test headless Web mode (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(find src-tauri/target -path '*/bundle/deb/*.deb' -print -quit)
+          test -n "$deb"
+          scripts/web/verify-linux-web-package.sh headless "$deb"
+
+      - name: Verify packaged Web UI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem src-tauri\target -Recurse -File -Filter *.msi | Select-Object -First 1
+          if (-not $msi) { throw "No MSI artifact was produced" }
+
+          $extract = Join-Path $env:RUNNER_TEMP "tabularis-msi-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $extract | Out-Null
+          $msiExtraction = Start-Process msiexec.exe -ArgumentList "/a", "`"$($msi.FullName)`"", "/qn", "TARGETDIR=`"$extract`"" -Wait -PassThru
+          if ($msiExtraction.ExitCode -ne 0) {
+            throw "MSI extraction failed with exit code $($msiExtraction.ExitCode)"
+          }
+
+          $index = Get-ChildItem $extract -Recurse -File -Filter index.html |
+            Where-Object { $_.FullName -match '[\\/]web-ui[\\/]index\.html$' } |
+            Select-Object -First 1
+          if (-not $index) { throw "The MSI does not contain web-ui/index.html" }
+          $assets = Join-Path $index.DirectoryName "assets"
+          if (-not (Get-ChildItem $assets -Recurse -File | Select-Object -First 1)) {
+            throw "The MSI does not contain Web UI assets"
+          }
+          if ((Get-FileHash packages\web-ui\dist\index.html).Hash -ne (Get-FileHash $index.FullName).Hash) {
+            throw "The MSI Web UI index differs from the built distribution"
+          }
+          Remove-Item $extract -Recurse -Force
+
+      - name: Stage portable Web UI bundle (Windows only)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri\tauri.conf.json -Raw | ConvertFrom-Json).version
+          $portableRoot = Join-Path $env:RUNNER_TEMP "tabularis_${version}_x64-portable"
+          New-Item -ItemType Directory -Path $portableRoot | Out-Null
+          Copy-Item src-tauri\target\release\tabularis.exe (Join-Path $portableRoot "tabularis.exe")
+          Copy-Item packages\web-ui\dist (Join-Path $portableRoot "web-ui") -Recurse
+          Compress-Archive -Path "$portableRoot\*" -DestinationPath "src-tauri\target\release\bundle\tabularis_${version}_x64-portable.zip"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tabularis-fork-${{ matrix.artifact }}
+          path: |
+            src-tauri/target/**/release/bundle/**/*.deb
+            src-tauri/target/**/release/bundle/**/*.rpm
+            src-tauri/target/**/release/bundle/**/*.AppImage
+            src-tauri/target/**/release/bundle/**/*.msi
+            src-tauri/target/**/release/bundle/**/*.exe
+            src-tauri/target/**/release/bundle/**/*-portable.zip
+          if-no-files-found: error
+          retention-days: 14
